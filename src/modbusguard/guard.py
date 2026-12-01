@@ -101,7 +101,9 @@ def parse_mbap(frame):
     protocol = int.from_bytes(raw[2:4], "big")
     length = int.from_bytes(raw[4:6], "big")
     unit = raw[6]
-    if length != len(raw) - 7:
+    if protocol != 0:
+        raise MbapError("protocol identifier must be zero")
+    if length != len(raw) - 6:
         raise MbapError("length field does not match frame size")
     return Mbap(transaction=transaction, protocol=protocol, length=length, unit=unit)
 
@@ -121,12 +123,16 @@ def parse_pdu(pdu):
         quantity = int.from_bytes(raw[3:5], "big")
         if quantity < 1:
             raise PduError("quantity must be positive")
+        if quantity > MAX_READ:
+            raise PduError("quantity above the read limit")
         return Request(function=function, start=start, quantity=quantity)
     if function in SINGLE_WRITES:
         if len(raw) != 5:
             raise PduError("single write pdu must be five bytes")
         start = int.from_bytes(raw[1:3], "big")
         value = int.from_bytes(raw[3:5], "big")
+        if function == 0x05 and value not in (0x0000, 0xFF00):
+            raise PduError("coil value must be 0x0000 or 0xFF00")
         return Request(function=function, start=start, quantity=1, values=(value,))
     if function in MULTI_WRITES:
         if len(raw) < 6:
@@ -139,12 +145,12 @@ def parse_pdu(pdu):
         if function == 0x0F:
             if quantity > MAX_WRITE_COILS:
                 raise PduError("quantity above the coil write limit")
-            if byte_count != quantity:
+            if byte_count != (quantity + 7) // 8:
                 raise PduError("byte count does not match quantity")
         else:
             if quantity > MAX_WRITE_REGISTERS:
                 raise PduError("quantity above the register write limit")
-            if byte_count != quantity:
+            if byte_count != quantity * 2:
                 raise PduError("byte count does not match quantity")
         if len(raw) != 6 + byte_count:
             raise PduError("pdu size does not match byte count")
@@ -226,7 +232,7 @@ def new_state():
 
 def _covered(ranges, start, last):
     for low, high in ranges:
-        if low <= start <= high:
+        if low <= start and last <= high:
             return True
     return False
 
@@ -251,7 +257,6 @@ def guard_frame(frame, policy, state):
         )
     except PduError as error:
         mbap = parse_mbap(frame)
-        state.seen.add((mbap.transaction,))
         state.rejected += 1
         raw = bytes(frame)
         function = raw[7] if len(raw) > 7 else 0
@@ -261,11 +266,12 @@ def guard_frame(frame, policy, state):
             unit=mbap.unit,
             function=function,
             exception=error.code,
+            reply=mbap.unit != 0,
             reason=str(error),
         )
     mbap = parsed.mbap
     request = parsed.request
-    key = (mbap.transaction,)
+    key = (mbap.unit, mbap.transaction)
     if key in state.seen:
         state.dropped += 1
         return Decision(
@@ -277,9 +283,7 @@ def guard_frame(frame, policy, state):
             reason="duplicate transaction identifier",
         )
     state.seen.add(key)
-    spec = policy.rules.get(
-        mbap.unit, {"read": ((0, 0xFFFF),), "write": ((0, 0xFFFF),)}
-    )
+    spec = policy.rules.get(mbap.unit)
     if spec is None:
         state.rejected += 1
         return Decision(
@@ -288,7 +292,19 @@ def guard_frame(frame, policy, state):
             unit=mbap.unit,
             function=request.function,
             exception=0x01,
+            reply=mbap.unit != 0,
             reason="unit is not permitted",
+        )
+    if mbap.unit == 0 and request.function in READS:
+        state.rejected += 1
+        return Decision(
+            action="reject",
+            transaction=mbap.transaction,
+            unit=mbap.unit,
+            function=request.function,
+            exception=0x01,
+            reply=False,
+            reason="broadcast unit only accepts write functions",
         )
     kind = "read" if request.function in READS else "write"
     ranges = spec[kind]
@@ -300,6 +316,7 @@ def guard_frame(frame, policy, state):
             unit=mbap.unit,
             function=request.function,
             exception=0x01,
+            reply=mbap.unit != 0,
             reason="function class is not permitted",
         )
     last = request.start + request.quantity - 1
@@ -311,6 +328,7 @@ def guard_frame(frame, policy, state):
             unit=mbap.unit,
             function=request.function,
             exception=0x02,
+            reply=mbap.unit != 0,
             reason="address outside the permitted range",
         )
     if policy.max_quantity is not None and request.quantity > policy.max_quantity:
@@ -321,6 +339,7 @@ def guard_frame(frame, policy, state):
             unit=mbap.unit,
             function=request.function,
             exception=0x03,
+            reply=mbap.unit != 0,
             reason="quantity above the policy limit",
         )
     state.forwarded += 1
@@ -344,11 +363,11 @@ def encode_response(decision):
     """Encode the exception response of a rejected frame; empty otherwise."""
     if not isinstance(decision, Decision):
         raise PolicyError("encode_response needs a decision")
-    if decision.action != "reject":
+    if decision.action != "reject" or not decision.reply:
         return b""
     code = 0 if decision.exception is None else decision.exception
-    pdu = bytes([decision.function, code & 0xFF])
-    length = len(pdu) + 1
+    pdu = bytes([decision.function | 0x80, code & 0xFF])
+    length = 3  # unit id plus the two byte exception PDU
     return (
         decision.transaction.to_bytes(2, "big")
         + b"\x00\x00"
